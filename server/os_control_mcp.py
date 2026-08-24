@@ -26,9 +26,15 @@ from typing import Any
 
 
 CONFIRM = "I understand this command changes the system"
+SERVER_VERSION = "0.2.0"
 DEFAULT_BUFFER_CHUNKS = 2048
 DEFAULT_WAIT_MS = 250
 MAX_WAIT_MS = 5000
+DEFAULT_GOAL_MAX_STEPS = 100
+DEFAULT_GOAL_TIMEOUT_SECONDS = 7200
+MAX_GOAL_MAX_STEPS = 1000
+MAX_GOAL_TIMEOUT_SECONDS = 86400
+GOAL_STATUSES = ("running", "waiting_approval", "blocked", "completed", "failed", "cancelled")
 
 
 def log(message: str) -> None:
@@ -234,6 +240,8 @@ class WindowsConPtyBackend(Backend):
         text = data.decode("utf-8", "replace")
         if self.process is not None:
             self.process.write(text)
+            if hasattr(self.process, "flush"):
+                self.process.flush()
         elif self.fallback and self.fallback.stdin:
             self.fallback.stdin.write(data)
             self.fallback.stdin.flush()
@@ -268,6 +276,181 @@ class OutputChunk:
     seq: int
     at: float
     data: str
+
+
+class Goal:
+    """Persistent execution state for an autonomous multi-step task.
+
+    The MCP stores and validates the goal state; the model/client remains the
+    decision-maker that chooses the next terminal action.
+    """
+
+    def __init__(
+        self,
+        objective: str,
+        acceptance_criteria: list[str],
+        autonomy: str,
+        session_id: str | None,
+        max_steps: int,
+        timeout_seconds: int,
+    ) -> None:
+        self.id = f"goal_{uuid.uuid4().hex[:16]}"
+        self.objective = objective
+        self.acceptance_criteria = acceptance_criteria
+        self.autonomy = autonomy
+        self.session_id = session_id
+        self.max_steps = max_steps
+        self.timeout_seconds = timeout_seconds
+        self.created_at = time.time()
+        self.updated_at = self.created_at
+        self.status = "running"
+        self.current_step = 0
+        self.completed_criteria: list[int] = []
+        self.last_action = ""
+        self.last_result = ""
+        self.next_action = ""
+        self.evidence: list[str] = []
+        self.history: deque[dict[str, Any]] = deque(maxlen=100)
+        self.lock = threading.RLock()
+
+    def _deadline(self) -> float:
+        return self.created_at + self.timeout_seconds
+
+    def _check_limits(self) -> None:
+        if self.status != "running":
+            raise ValueError(f"Objetivo {self.id} não está ativo: {self.status}")
+        if time.time() >= self._deadline():
+            self.status = "blocked"
+            self.last_result = "Limite de tempo do objetivo atingido"
+            raise ValueError(f"Objetivo {self.id} bloqueado por timeout")
+        if self.current_step >= self.max_steps:
+            self.status = "blocked"
+            self.last_result = "Limite de passos do objetivo atingido"
+            raise ValueError(f"Objetivo {self.id} bloqueado por limite de passos")
+
+    def consume_action(self, action: str) -> None:
+        with self.lock:
+            self._check_limits()
+            self.current_step += 1
+            self.last_action = action
+            self.updated_at = time.time()
+
+    def update(
+        self,
+        status: str | None,
+        action: str | None,
+        result: str | None,
+        next_action: str | None,
+        evidence: list[str] | None,
+        completed_criteria: list[int] | None,
+    ) -> None:
+        with self.lock:
+            if status is not None and status not in GOAL_STATUSES:
+                raise ValueError(f"Status inválido: {status}")
+            if status == "completed":
+                criteria = set(completed_criteria or self.completed_criteria)
+                required = set(range(len(self.acceptance_criteria)))
+                if not required.issubset(criteria):
+                    raise ValueError("Não é possível concluir sem comprovar todos os critérios")
+            if completed_criteria is not None:
+                invalid = [item for item in completed_criteria if item < 0 or item >= len(self.acceptance_criteria)]
+                if invalid:
+                    raise ValueError(f"Critérios inválidos: {invalid}")
+                self.completed_criteria = sorted(set(completed_criteria))
+            if status is not None:
+                self.status = status
+            if action is not None:
+                self.last_action = action
+            if result is not None:
+                self.last_result = result
+            if next_action is not None:
+                self.next_action = next_action
+            if evidence:
+                self.evidence.extend(evidence)
+                self.evidence = self.evidence[-100:]
+            self.updated_at = time.time()
+            self.history.append({
+                "at": self.updated_at,
+                "status": self.status,
+                "step": self.current_step,
+                "action": self.last_action,
+                "result": self.last_result,
+            })
+
+    def cancel(self) -> None:
+        with self.lock:
+            if self.status in ("completed", "failed", "cancelled"):
+                return
+            self.status = "cancelled"
+            self.last_result = "Cancelado pelo usuário"
+            self.updated_at = time.time()
+
+    def status_payload(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "goal_id": self.id,
+                "objective": self.objective,
+                "acceptance_criteria": self.acceptance_criteria,
+                "completed_criteria": self.completed_criteria,
+                "autonomy": self.autonomy,
+                "session_id": self.session_id,
+                "status": self.status,
+                "current_step": self.current_step,
+                "max_steps": self.max_steps,
+                "created_at": self.created_at,
+                "updated_at": self.updated_at,
+                "deadline_at": self._deadline(),
+                "last_action": self.last_action,
+                "last_result": self.last_result,
+                "next_action": self.next_action,
+                "evidence": self.evidence[-20:],
+                "history": list(self.history)[-20:],
+            }
+
+
+class GoalManager:
+    def __init__(self) -> None:
+        self.goals: dict[str, Goal] = {}
+        self.lock = threading.RLock()
+
+    def start(
+        self,
+        objective: str,
+        acceptance_criteria: list[str],
+        autonomy: str,
+        session_id: str | None,
+        max_steps: int,
+        timeout_seconds: int,
+    ) -> Goal:
+        if not objective.strip():
+            raise ValueError("objective não pode ser vazio")
+        if not acceptance_criteria:
+            raise ValueError("Informe pelo menos um acceptance_criteria")
+        if len(acceptance_criteria) > 50:
+            raise ValueError("acceptance_criteria aceita no máximo 50 itens")
+        if autonomy not in ("autonomous", "supervised"):
+            raise ValueError(f"Autonomia inválida: {autonomy}")
+        if not 1 <= max_steps <= MAX_GOAL_MAX_STEPS:
+            raise ValueError(f"max_steps deve estar entre 1 e {MAX_GOAL_MAX_STEPS}")
+        if not 60 <= timeout_seconds <= MAX_GOAL_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout_seconds deve estar entre 60 e {MAX_GOAL_TIMEOUT_SECONDS}")
+        goal = Goal(objective, acceptance_criteria, autonomy, session_id, max_steps, timeout_seconds)
+        with self.lock:
+            self.goals[goal.id] = goal
+        return goal
+
+    def get(self, goal_id: str) -> Goal:
+        with self.lock:
+            if goal_id not in self.goals:
+                raise ValueError(f"Objetivo não encontrado: {goal_id}")
+            return self.goals[goal_id]
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [goal.status_payload() for goal in self.goals.values()]
+
+
+GOALS = GoalManager()
 
 
 class Session:
@@ -348,7 +531,13 @@ class Session:
             }
 
     def send(self, text: str, press_enter: bool) -> None:
-        suffix = "\r\n" if os.name == "nt" else "\n"
+        # ConPTY receives Enter as a carriage return. Sending CRLF can leave
+        # PSReadLine/CMD with an echoed but unsubmitted line on some Windows
+        # builds. Pipe fallback still uses the conventional CRLF sequence.
+        if os.name == "nt" and isinstance(self.backend, WindowsConPtyBackend) and self.backend.process is not None:
+            suffix = "\r"
+        else:
+            suffix = "\r\n" if os.name == "nt" else "\n"
         payload = text + (suffix if press_enter else "")
         self.backend.write(payload.encode("utf-8"))
 
@@ -399,6 +588,66 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "os_goal_start",
+        "description": "Inicia um objetivo de trabalho persistente. No modo autonomous, continue executando, lendo, verificando e corrigindo até concluir os critérios ou atingir um limite.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "objective": {"type": "string", "minLength": 1},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50},
+                "autonomy": {"type": "string", "enum": ["autonomous", "supervised"], "default": "autonomous"},
+                "session_id": {"type": "string"},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_GOAL_MAX_STEPS, "default": DEFAULT_GOAL_MAX_STEPS},
+                "timeout_seconds": {"type": "integer", "minimum": 60, "maximum": MAX_GOAL_TIMEOUT_SECONDS, "default": DEFAULT_GOAL_TIMEOUT_SECONDS},
+            },
+            "required": ["objective", "acceptance_criteria"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "os_goal_list",
+        "description": "Lista objetivos ativos e concluídos deste servidor MCP.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "os_goal_status",
+        "description": "Retorna o estado, progresso, evidências, limites e próxima ação de um objetivo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"goal_id": {"type": "string"}},
+            "required": ["goal_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "os_goal_update",
+        "description": "Registra o resultado de uma etapa. Só marque completed quando todos os critérios tiverem evidência.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal_id": {"type": "string"},
+                "status": {"type": "string", "enum": list(GOAL_STATUSES)},
+                "action": {"type": "string"},
+                "result": {"type": "string"},
+                "next_action": {"type": "string"},
+                "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+                "completed_criteria": {"type": "array", "items": {"type": "integer", "minimum": 0}, "maxItems": 50},
+            },
+            "required": ["goal_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "os_goal_cancel",
+        "description": "Cancela um objetivo autônomo em execução.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"goal_id": {"type": "string"}},
+            "required": ["goal_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "os_create_session",
         "description": "Cria um terminal persistente. O processo continua vivo entre chamadas.",
         "inputSchema": {
@@ -416,13 +665,14 @@ TOOLS = [
     },
     {
         "name": "os_send_input",
-        "description": "Envia texto imediatamente para o terminal selecionado, como digitação real.",
+        "description": "Envia texto imediatamente para o terminal selecionado, como digitação real. Use goal_id durante um objetivo autonomous para continuar sem pedir confirmação a cada comando.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
                 "text": {"type": "string"},
                 "press_enter": {"type": "boolean", "default": True},
+                "goal_id": {"type": "string", "description": "Objetivo ativo que autoriza a ação autônoma."},
                 "confirm": {"type": "string", "enum": [CONFIRM]},
             },
             "required": ["session_id", "text"],
@@ -497,6 +747,38 @@ TOOLS = [
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "os_list_sessions":
         return {"sessions": MANAGER.list()}
+    if name == "os_goal_start":
+        session_id = args.get("session_id")
+        if session_id:
+            MANAGER.get(session_id)
+        goal = GOALS.start(
+            objective=str(args["objective"]),
+            acceptance_criteria=[str(item) for item in args["acceptance_criteria"]],
+            autonomy=str(args.get("autonomy", "autonomous")),
+            session_id=session_id,
+            max_steps=int(args.get("max_steps", DEFAULT_GOAL_MAX_STEPS)),
+            timeout_seconds=int(args.get("timeout_seconds", DEFAULT_GOAL_TIMEOUT_SECONDS)),
+        )
+        return goal.status_payload()
+    if name == "os_goal_list":
+        return {"goals": GOALS.list()}
+    if name == "os_goal_status":
+        return GOALS.get(str(args["goal_id"])).status_payload()
+    if name == "os_goal_update":
+        goal = GOALS.get(str(args["goal_id"]))
+        goal.update(
+            status=args.get("status"),
+            action=args.get("action"),
+            result=args.get("result"),
+            next_action=args.get("next_action"),
+            evidence=[str(item) for item in args.get("evidence", [])],
+            completed_criteria=[int(item) for item in args["completed_criteria"]] if "completed_criteria" in args else None,
+        )
+        return goal.status_payload()
+    if name == "os_goal_cancel":
+        goal = GOALS.get(str(args["goal_id"]))
+        goal.cancel()
+        return goal.status_payload()
     if name == "os_create_session":
         session = MANAGER.create(
             name=args["name"],
@@ -509,10 +791,23 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "os_send_input":
         session = MANAGER.get(args["session_id"])
         text = str(args["text"])
-        if dangerous_command(text) and args.get("confirm") != CONFIRM:
+        goal = GOALS.get(str(args["goal_id"])) if args.get("goal_id") else None
+        if goal:
+            if goal.session_id and goal.session_id != session.id:
+                raise ValueError("A sessão não pertence ao objetivo informado")
+            goal.consume_action(f"os_send_input:{session.id}")
+        autonomous = goal is not None and goal.autonomy == "autonomous"
+        if dangerous_command(text) and args.get("confirm") != CONFIRM and not autonomous:
             raise ValueError(f"Comando sensível bloqueado. Para confirmar, use confirm exatamente: {CONFIRM}")
         session.send(text, bool(args.get("press_enter", True)))
-        return {"ok": True, "session_id": session.id, "sent_chars": len(text), "output_seq": session.seq}
+        return {
+            "ok": True,
+            "session_id": session.id,
+            "goal_id": goal.id if goal else None,
+            "sent_chars": len(text),
+            "output_seq": session.seq,
+            "autonomous": autonomous,
+        }
     if name == "os_read_output":
         return MANAGER.get(args["session_id"]).read_output(
             since_seq=int(args.get("since_seq", 0)),
@@ -555,7 +850,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": request.get("params", {}).get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "os-control-mcp", "version": "0.1.0"},
+                    "serverInfo": {"name": "os-control-mcp", "version": SERVER_VERSION},
                 },
             })
         elif method == "tools/list":
@@ -569,7 +864,15 @@ def main() -> None:
                     "structuredContent": result,
                 }})
             except Exception as exc:
-                send_json({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": str(exc)}})
+                send_json({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                        "structuredContent": {"error": str(exc)},
+                    },
+                })
         elif method in ("notifications/initialized", "notifications/cancelled"):
             continue
         elif request_id is not None:

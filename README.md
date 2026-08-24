@@ -4,6 +4,10 @@ MCP local para sessões persistentes de terminal. O processo mantém Bash,
 CMD, PowerShell, pwsh ou WSL ativos e separa envio de entrada da leitura
 incremental da saída.
 
+Também possui objetivos persistentes: o agente pode criar um objetivo com
+critérios de aceitação, executar várias etapas, verificar evidências e
+continuar até concluir, falhar, ficar bloqueado ou atingir os limites definidos.
+
 > **Atenção:** este servidor controla processos com as permissões do usuário
 > que o executa. Use-o localmente, não rode como administrador/root por padrão
 > e nunca exponha o processo diretamente à internet.
@@ -26,14 +30,31 @@ O servidor usa MCP JSONL por `stdio`. Não abre uma porta de rede por padrão.
 3. `os_read_output` usa `since_seq` para buscar apenas saída nova.
 4. `os_session_status` acompanha PID, shell, diretório e encerramento.
 
-Comandos potencialmente destrutivos exigem confirmação explícita. O servidor
-é destinado a uso local e deve continuar protegido por autenticação e escopo
-quando for colocado atrás de um túnel remoto.
+Fora de um objetivo `autonomous`, comandos potencialmente destrutivos exigem
+confirmação explícita. Em um objetivo autônomo, a autorização é contínua dentro
+dos limites de passos e tempo definidos pelo objetivo. O servidor é destinado a
+uso local e deve continuar protegido por autenticação e escopo quando for
+colocado atrás de um túnel remoto.
+
+## Objetivos autônomos
+
+Fluxo recomendado:
+
+1. `os_create_session` cria o terminal persistente.
+2. `os_goal_start` recebe o objetivo, critérios e `session_id`.
+3. `os_send_input` usa o `goal_id` para executar sem confirmação repetitiva.
+4. `os_read_output` lê a saída incremental.
+5. `os_goal_update` registra ação, resultado, evidência e próxima etapa.
+6. O agente repete até comprovar todos os critérios.
+
+O servidor não inventa a próxima ação nem chama o modelo sozinho; ele mantém o
+estado e os limites do objetivo. O cliente/agente deve continuar fazendo as
+chamadas até o estado terminal.
 
 ## Instalação
 
 ```bash
-git clone https://github.com/SEU_USUARIO/os-control-mcp.git
+git clone https://github.com/Willian-2-0-0-1/os-control-mcp.git
 cd os-control-mcp
 python -m pip install -r requirements.txt
 ```

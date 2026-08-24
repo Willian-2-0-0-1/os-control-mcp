@@ -1,7 +1,7 @@
 {
   "name": "os-control-mcp",
-  "version": "0.1.0",
-  "description": "MCP local para controlar sessões interativas de Bash, CMD, PowerShell e WSL com entrada imediata e saída incremental.",
+  "version": "0.2.0",
+  "description": "MCP local para controlar sessões interativas e objetivos autônomos de Bash, CMD, PowerShell e WSL.",
   "author": {
     "name": "Open source contributors"
   },
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "OS Control MCP",
     "shortDescription": "Controla terminais interativos locais.",
-    "longDescription": "Cria sessões persistentes de shell, envia entrada como digitação real, acompanha saída incremental e controla Bash, CMD, PowerShell e WSL.",
+    "longDescription": "Cria sessões persistentes de shell, envia entrada como digitação real, acompanha saída incremental e permite objetivos autônomos com critérios, evidências e limites.",
     "developerName": "Open source contributors",
     "category": "Productivity",
     "capabilities": [
@@ -20,7 +20,8 @@
     "defaultPrompt": [
       "Liste as sessões de terminal ativas.",
       "Crie uma sessão Bash ou PowerShell.",
-      "Leia a saída nova da sessão selecionada."
+      "Leia a saída nova da sessão selecionada.",
+      "Execute um objetivo autônomo até comprovar todos os critérios."
     ]
   },
   "mcpServers": "./.mcp.json"
