@@ -1,0 +1,2 @@
+# Windows: enables ConPTY for real interactive CMD/PowerShell sessions.
+pywinpty>=2.0.13; platform_system == "Windows"
