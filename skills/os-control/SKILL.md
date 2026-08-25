@@ -30,6 +30,12 @@ aprovação manual.
 Use `os_list_sessions` antes de operar uma sessão existente. Confirme o
 `session_id`, o shell e o diretório antes de enviar entrada.
 
+O MCP suporta vários chats simultâneos. Quando o cliente fornecer um
+identificador estável de conversa, preserve-o como `client_id` em todas as
+chamadas para manter sessões e objetivos separados. Sem `client_id`, trate a
+lista como estado compartilhado do servidor e nunca assuma que uma sessão
+criada nesta conversa é a única sessão ativa.
+
 Use `os_send_input` para digitar no terminal e `os_read_output` com o último
 `next_seq` e `next_offset` para buscar apenas a saída nova. Pode usar
 `max_bytes` grande quando a tarefa exigir saída extensa. Se a resposta vier

@@ -8,6 +8,12 @@ Também possui objetivos persistentes: o agente pode criar um objetivo com
 critérios de aceitação, executar várias etapas, verificar evidências e
 continuar até concluir, falhar, ficar bloqueado ou atingir os limites definidos.
 
+O dispatcher atende chamadas MCP concorrentes. Assim, vários chats podem ler,
+acompanhar e operar sessões no mesmo processo sem que uma leitura longa de
+saída bloqueie as outras. Sessões e objetivos aceitam `client_id` opcional para
+separar o contexto de cada chat; sem esse campo, o servidor mantém o comportamento
+compatível e lista o estado compartilhado.
+
 > **Atenção:** este servidor controla processos com as permissões do usuário
 > que o executa. Use-o localmente, não rode como administrador/root por padrão
 > e nunca exponha o processo diretamente à internet.
@@ -15,6 +21,8 @@ continuar até concluir, falhar, ficar bloqueado ou atingir os limites definidos
 ## Transporte
 
 O servidor usa MCP JSONL por `stdio`. Não abre uma porta de rede por padrão.
+As respostas JSON-RPC podem chegar fora da ordem quando há chamadas
+simultâneas; clientes devem correlacioná-las pelo campo `id`.
 
 ## Shells
 
@@ -29,6 +37,11 @@ O servidor usa MCP JSONL por `stdio`. Não abre uma porta de rede por padrão.
 2. `os_send_input` escreve imediatamente no PTY/ConPTY.
 3. `os_read_output` usa `since_seq` e `since_offset` para buscar apenas saída nova, inclusive quando a resposta precisa ser paginada.
 4. `os_session_status` acompanha PID, shell, diretório e encerramento.
+
+Para separar recursos por chat, envie o mesmo `client_id` em `os_create_session`
+e nas chamadas seguintes (`os_read_output`, `os_send_input`, `os_goal_*`, etc.).
+Também é possível fornecer esse identificador em `_meta.os_control_client_id`
+no request MCP; nesse caso ele é aplicado automaticamente às ferramentas.
 
 Fora de um objetivo `autonomous`, comandos potencialmente destrutivos exigem
 confirmação explícita. Em um objetivo autônomo, a autorização é contínua dentro

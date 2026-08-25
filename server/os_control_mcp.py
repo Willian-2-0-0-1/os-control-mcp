@@ -26,7 +26,7 @@ from typing import Any
 
 
 CONFIRM = "I understand this command changes the system"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 DEFAULT_BUFFER_CHUNKS = 2048
 MAX_BUFFER_CHUNKS = 8192
 MAX_BUFFER_BYTES = 16 * 1024 * 1024
@@ -39,6 +39,10 @@ DEFAULT_GOAL_TIMEOUT_SECONDS = 7200
 MAX_GOAL_MAX_STEPS = 1000
 MAX_GOAL_TIMEOUT_SECONDS = 86400
 GOAL_STATUSES = ("running", "waiting_approval", "blocked", "completed", "failed", "cancelled")
+DEFAULT_CLIENT_ID = "default"
+_STDOUT_LOCK = threading.Lock()
+_REQUEST_THREADS: set[threading.Thread] = set()
+_REQUEST_THREADS_LOCK = threading.Lock()
 
 
 def log(message: str) -> None:
@@ -47,8 +51,10 @@ def log(message: str) -> None:
 
 def send_json(value: dict[str, Any]) -> None:
     # MCP stdio uses one JSON-RPC message per line.
-    sys.stdout.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(payload)
+        sys.stdout.flush()
 
 
 def read_json() -> dict[str, Any] | None:
@@ -295,6 +301,7 @@ class Goal:
         acceptance_criteria: list[str],
         autonomy: str,
         session_id: str | None,
+        client_id: str,
         max_steps: int,
         timeout_seconds: int,
     ) -> None:
@@ -303,6 +310,7 @@ class Goal:
         self.acceptance_criteria = acceptance_criteria
         self.autonomy = autonomy
         self.session_id = session_id
+        self.client_id = client_id
         self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
         self.created_at = time.time()
@@ -398,6 +406,7 @@ class Goal:
                 "completed_criteria": self.completed_criteria,
                 "autonomy": self.autonomy,
                 "session_id": self.session_id,
+                "client_id": self.client_id,
                 "status": self.status,
                 "current_step": self.current_step,
                 "max_steps": self.max_steps,
@@ -423,6 +432,7 @@ class GoalManager:
         acceptance_criteria: list[str],
         autonomy: str,
         session_id: str | None,
+        client_id: str,
         max_steps: int,
         timeout_seconds: int,
     ) -> Goal:
@@ -438,30 +448,38 @@ class GoalManager:
             raise ValueError(f"max_steps deve estar entre 1 e {MAX_GOAL_MAX_STEPS}")
         if not 60 <= timeout_seconds <= MAX_GOAL_TIMEOUT_SECONDS:
             raise ValueError(f"timeout_seconds deve estar entre 60 e {MAX_GOAL_TIMEOUT_SECONDS}")
-        goal = Goal(objective, acceptance_criteria, autonomy, session_id, max_steps, timeout_seconds)
+        goal = Goal(objective, acceptance_criteria, autonomy, session_id, client_id, max_steps, timeout_seconds)
         with self.lock:
             self.goals[goal.id] = goal
         return goal
 
-    def get(self, goal_id: str) -> Goal:
+    def get(self, goal_id: str, client_id: str | None = None) -> Goal:
         with self.lock:
             if goal_id not in self.goals:
                 raise ValueError(f"Objetivo não encontrado: {goal_id}")
-            return self.goals[goal_id]
+            goal = self.goals[goal_id]
+            if client_id and goal.client_id != client_id:
+                raise ValueError(f"Objetivo {goal_id} não pertence ao client_id informado")
+            return goal
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, client_id: str | None = None) -> list[dict[str, Any]]:
         with self.lock:
-            return [goal.status_payload() for goal in self.goals.values()]
+            return [
+                goal.status_payload()
+                for goal in self.goals.values()
+                if not client_id or goal.client_id == client_id
+            ]
 
 
 GOALS = GoalManager()
 
 
 class Session:
-    def __init__(self, name: str, shell: str, cwd: str | None, cols: int, rows: int) -> None:
+    def __init__(self, name: str, shell: str, cwd: str | None, cols: int, rows: int, client_id: str) -> None:
         self.id = f"sess_{uuid.uuid4().hex[:16]}"
         self.name = name
         self.shell = shell
+        self.client_id = client_id
         self.cwd = cwd or str(Path.cwd())
         self.created_at = time.time()
         self.backend: Backend = PosixPtyBackend() if os.name != "nt" else WindowsConPtyBackend()
@@ -469,6 +487,7 @@ class Session:
         self.buffer_bytes = 0
         self.seq = 0
         self.lock = threading.RLock()
+        self.io_lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.closed = False
         self.cols = cols
@@ -513,6 +532,7 @@ class Session:
             "session_id": self.id,
             "name": self.name,
             "shell": self.shell,
+            "client_id": self.client_id,
             "cwd": self.cwd,
             "pid": self.backend.pid,
             "alive": self.alive(),
@@ -598,10 +618,12 @@ class Session:
         else:
             suffix = "\r\n" if os.name == "nt" else "\n"
         payload = text + (suffix if press_enter else "")
-        self.backend.write(payload.encode("utf-8"))
+        with self.io_lock:
+            self.backend.write(payload.encode("utf-8"))
 
     def close(self) -> None:
-        self.backend.close()
+        with self.io_lock:
+            self.backend.close()
         with self.changed:
             self.closed = True
             self.changed.notify_all()
@@ -612,29 +634,40 @@ class SessionManager:
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
 
-    def create(self, name: str, shell: str, cwd: str | None, cols: int, rows: int) -> Session:
-        session = Session(name, shell, cwd, cols, rows)
+    def create(self, name: str, shell: str, cwd: str | None, cols: int, rows: int, client_id: str) -> Session:
+        session = Session(name, shell, cwd, cols, rows, client_id)
         session.start()
         with self.lock:
             self.sessions[session.id] = session
         return session
 
-    def get(self, session_id: str) -> Session:
+    def get(self, session_id: str, client_id: str | None = None) -> Session:
         with self.lock:
             if session_id not in self.sessions:
                 raise ValueError(f"Sessão não encontrada: {session_id}")
-            return self.sessions[session_id]
+            session = self.sessions[session_id]
+            if client_id and session.client_id != client_id:
+                raise ValueError(f"Sessão {session_id} não pertence ao client_id informado")
+            return session
 
-    def delete(self, session_id: str) -> dict[str, Any]:
-        session = self.get(session_id)
+    def delete(self, session_id: str, client_id: str | None = None) -> dict[str, Any]:
+        session = self.get(session_id, client_id)
         session.close()
         with self.lock:
             self.sessions.pop(session_id, None)
         return {"ok": True, "session_id": session_id}
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, client_id: str | None = None) -> list[dict[str, Any]]:
         with self.lock:
-            return [session.status() for session in self.sessions.values()]
+            return [
+                session.status()
+                for session in self.sessions.values()
+                if not client_id or session.client_id == client_id
+            ]
+
+    def ids(self) -> list[str]:
+        with self.lock:
+            return list(self.sessions)
 
 
 MANAGER = SessionManager()
@@ -643,8 +676,12 @@ MANAGER = SessionManager()
 TOOLS = [
     {
         "name": "os_list_sessions",
-        "description": "Lista sessões persistentes de Bash, CMD, PowerShell ou WSL.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "Lista sessões persistentes de Bash, CMD, PowerShell ou WSL. Use client_id para filtrar o contexto de um chat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"client_id": {"type": "string", "minLength": 1}},
+            "additionalProperties": False,
+        },
     },
     {
         "name": "os_goal_start",
@@ -656,6 +693,7 @@ TOOLS = [
                 "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50},
                 "autonomy": {"type": "string", "enum": ["autonomous", "supervised"], "default": "autonomous"},
                 "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_GOAL_MAX_STEPS, "default": DEFAULT_GOAL_MAX_STEPS},
                 "timeout_seconds": {"type": "integer", "minimum": 60, "maximum": MAX_GOAL_TIMEOUT_SECONDS, "default": DEFAULT_GOAL_TIMEOUT_SECONDS},
             },
@@ -665,15 +703,22 @@ TOOLS = [
     },
     {
         "name": "os_goal_list",
-        "description": "Lista objetivos ativos e concluídos deste servidor MCP.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "Lista objetivos ativos e concluídos deste servidor MCP. Use client_id para filtrar o contexto de um chat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"client_id": {"type": "string", "minLength": 1}},
+            "additionalProperties": False,
+        },
     },
     {
         "name": "os_goal_status",
         "description": "Retorna o estado, progresso, evidências, limites e próxima ação de um objetivo.",
         "inputSchema": {
             "type": "object",
-            "properties": {"goal_id": {"type": "string"}},
+            "properties": {
+                "goal_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
+            },
             "required": ["goal_id"],
             "additionalProperties": False,
         },
@@ -685,6 +730,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "goal_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "status": {"type": "string", "enum": list(GOAL_STATUSES)},
                 "action": {"type": "string"},
                 "result": {"type": "string"},
@@ -701,7 +747,10 @@ TOOLS = [
         "description": "Cancela um objetivo autônomo em execução.",
         "inputSchema": {
             "type": "object",
-            "properties": {"goal_id": {"type": "string"}},
+            "properties": {
+                "goal_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
+            },
             "required": ["goal_id"],
             "additionalProperties": False,
         },
@@ -713,6 +762,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "shell": {"type": "string", "enum": ["bash", "sh", "zsh", "cmd", "powershell", "pwsh", "wsl-bash"]},
                 "cwd": {"type": "string"},
                 "cols": {"type": "integer", "minimum": 40, "maximum": 300, "default": 120},
@@ -729,6 +779,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "text": {"type": "string"},
                 "press_enter": {"type": "boolean", "default": True},
                 "goal_id": {"type": "string", "description": "Objetivo ativo que autoriza a ação autônoma."},
@@ -745,6 +796,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "since_seq": {"type": "integer", "minimum": 0, "default": 0},
                 "since_offset": {"type": "integer", "minimum": 0, "default": 0},
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS},
@@ -759,7 +811,10 @@ TOOLS = [
         "description": "Retorna PID, shell, diretório, estado e sequência de saída da sessão.",
         "inputSchema": {
             "type": "object",
-            "properties": {"session_id": {"type": "string"}},
+            "properties": {
+                "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
+            },
             "required": ["session_id"],
             "additionalProperties": False,
         },
@@ -769,7 +824,10 @@ TOOLS = [
         "description": "Envia Ctrl-C para interromper o processo em primeiro plano.",
         "inputSchema": {
             "type": "object",
-            "properties": {"session_id": {"type": "string"}},
+            "properties": {
+                "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
+            },
             "required": ["session_id"],
             "additionalProperties": False,
         },
@@ -781,6 +839,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "cols": {"type": "integer", "minimum": 40, "maximum": 300},
                 "rows": {"type": "integer", "minimum": 10, "maximum": 100},
             },
@@ -795,6 +854,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
                 "confirm": {"type": "string", "enum": [CONFIRM]},
             },
             "required": ["session_id", "confirm"],
@@ -804,28 +864,47 @@ TOOLS = [
 ]
 
 
-def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _scope_client_id(args: dict[str, Any], context_client_id: str | None) -> str | None:
+    """Resolve an optional chat scope from tool arguments or MCP request metadata."""
+    value = args.get("client_id") or context_client_id
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _effective_client_id(args: dict[str, Any], context_client_id: str | None) -> str:
+    return _scope_client_id(args, context_client_id) or DEFAULT_CLIENT_ID
+
+
+def call_tool(
+    name: str,
+    args: dict[str, Any],
+    context_client_id: str | None = None,
+) -> dict[str, Any]:
+    scope_client_id = _scope_client_id(args, context_client_id)
     if name == "os_list_sessions":
-        return {"sessions": MANAGER.list()}
+        return {"sessions": MANAGER.list(scope_client_id)}
     if name == "os_goal_start":
         session_id = args.get("session_id")
         if session_id:
-            MANAGER.get(session_id)
+            MANAGER.get(session_id, scope_client_id)
         goal = GOALS.start(
             objective=str(args["objective"]),
             acceptance_criteria=[str(item) for item in args["acceptance_criteria"]],
             autonomy=str(args.get("autonomy", "autonomous")),
             session_id=session_id,
+            client_id=_effective_client_id(args, context_client_id),
             max_steps=int(args.get("max_steps", DEFAULT_GOAL_MAX_STEPS)),
             timeout_seconds=int(args.get("timeout_seconds", DEFAULT_GOAL_TIMEOUT_SECONDS)),
         )
         return goal.status_payload()
     if name == "os_goal_list":
-        return {"goals": GOALS.list()}
+        return {"goals": GOALS.list(scope_client_id)}
     if name == "os_goal_status":
-        return GOALS.get(str(args["goal_id"])).status_payload()
+        return GOALS.get(str(args["goal_id"]), scope_client_id).status_payload()
     if name == "os_goal_update":
-        goal = GOALS.get(str(args["goal_id"]))
+        goal = GOALS.get(str(args["goal_id"]), scope_client_id)
         goal.update(
             status=args.get("status"),
             action=args.get("action"),
@@ -836,7 +915,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         return goal.status_payload()
     if name == "os_goal_cancel":
-        goal = GOALS.get(str(args["goal_id"]))
+        goal = GOALS.get(str(args["goal_id"]), scope_client_id)
         goal.cancel()
         return goal.status_payload()
     if name == "os_create_session":
@@ -846,12 +925,13 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             cwd=args.get("cwd"),
             cols=int(args.get("cols", 120)),
             rows=int(args.get("rows", 32)),
+            client_id=_effective_client_id(args, context_client_id),
         )
         return session.status()
     if name == "os_send_input":
-        session = MANAGER.get(args["session_id"])
+        session = MANAGER.get(args["session_id"], scope_client_id)
         text = str(args["text"])
-        goal = GOALS.get(str(args["goal_id"])) if args.get("goal_id") else None
+        goal = GOALS.get(str(args["goal_id"]), scope_client_id) if args.get("goal_id") else None
         if goal:
             if goal.session_id and goal.session_id != session.id:
                 raise ValueError("A sessão não pertence ao objetivo informado")
@@ -869,47 +949,58 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "autonomous": autonomous,
         }
     if name == "os_read_output":
-        return MANAGER.get(args["session_id"]).read_output(
+        return MANAGER.get(args["session_id"], scope_client_id).read_output(
             since_seq=int(args.get("since_seq", 0)),
             since_offset=int(args.get("since_offset", 0)),
             wait_ms=int(args.get("wait_ms", DEFAULT_WAIT_MS)),
             max_bytes=int(args.get("max_bytes", DEFAULT_READ_BYTES)),
         )
     if name == "os_session_status":
-        return MANAGER.get(args["session_id"]).status()
+        return MANAGER.get(args["session_id"], scope_client_id).status()
     if name == "os_interrupt":
-        session = MANAGER.get(args["session_id"])
-        session.backend.interrupt()
+        session = MANAGER.get(args["session_id"], scope_client_id)
+        with session.io_lock:
+            session.backend.interrupt()
         return {"ok": True, "session_id": session.id}
     if name == "os_resize_session":
-        session = MANAGER.get(args["session_id"])
-        session.backend.resize(int(args["cols"]), int(args["rows"]))
+        session = MANAGER.get(args["session_id"], scope_client_id)
+        with session.io_lock:
+            session.backend.resize(int(args["cols"]), int(args["rows"]))
         return {"ok": True, "session_id": session.id, "cols": int(args["cols"]), "rows": int(args["rows"])}
     if name == "os_close_session":
         if args.get("confirm") != CONFIRM:
             raise ValueError(f"Encerramento bloqueado. Para confirmar, use confirm exatamente: {CONFIRM}")
-        return MANAGER.delete(args["session_id"])
+        return MANAGER.delete(args["session_id"], scope_client_id)
     raise ValueError(f"Ferramenta desconhecida: {name}")
 
 
-def main() -> None:
-    while True:
-        request = read_json()
-        if request is None:
-            for session_id in list(MANAGER.sessions):
-                try:
-                    MANAGER.delete(session_id)
-                except Exception:
-                    pass
-            return
+def _request_client_id(params: dict[str, Any]) -> str | None:
+    """Read an optional stable chat scope from MCP request metadata."""
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    for key in ("os_control_client_id", "client_id", "chat_id", "conversation_id"):
+        value = meta.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return None
+
+
+def _handle_request(request: dict[str, Any]) -> None:
+    """Handle one JSON-RPC request without blocking other chat requests."""
+    try:
         request_id = request.get("id")
         method = request.get("method")
+        params = request.get("params", {})
+        if not isinstance(params, dict):
+            params = {}
+        context_client_id = _request_client_id(params)
         if method == "initialize":
             send_json({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
-                    "protocolVersion": request.get("params", {}).get("protocolVersion", "2024-11-05"),
+                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "os-control-mcp", "version": SERVER_VERSION},
                 },
@@ -918,8 +1009,11 @@ def main() -> None:
             send_json({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
         elif method == "tools/call":
             try:
-                params = request.get("params", {})
-                result = call_tool(params.get("name", ""), params.get("arguments", {}))
+                result = call_tool(
+                    params.get("name", ""),
+                    params.get("arguments", {}),
+                    context_client_id,
+                )
                 send_json({"jsonrpc": "2.0", "id": request_id, "result": {
                     "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
                     "structuredContent": result,
@@ -935,9 +1029,42 @@ def main() -> None:
                     },
                 })
         elif method in ("notifications/initialized", "notifications/cancelled"):
-            continue
+            return
         elif request_id is not None:
             send_json({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"Método não suportado: {method}"}})
+    finally:
+        with _REQUEST_THREADS_LOCK:
+            _REQUEST_THREADS.discard(threading.current_thread())
+
+
+def _dispatch_request(request: dict[str, Any]) -> None:
+    """Start a request worker; long-polling output reads no longer block other chats."""
+    worker = threading.Thread(
+        target=_handle_request,
+        args=(request,),
+        name=f"os-control-rpc-{request.get('id', 'notification')}",
+        daemon=True,
+    )
+    with _REQUEST_THREADS_LOCK:
+        _REQUEST_THREADS.add(worker)
+    worker.start()
+
+
+def main() -> None:
+    while True:
+        request = read_json()
+        if request is None:
+            for session_id in MANAGER.ids():
+                try:
+                    MANAGER.delete(session_id)
+                except Exception:
+                    pass
+            with _REQUEST_THREADS_LOCK:
+                workers = list(_REQUEST_THREADS)
+            for worker in workers:
+                worker.join(timeout=2)
+            return
+        _dispatch_request(request)
 
 
 if __name__ == "__main__":
