@@ -27,7 +27,7 @@ O servidor usa MCP JSONL por `stdio`. Não abre uma porta de rede por padrão.
 
 1. `os_create_session` cria uma sessão persistente.
 2. `os_send_input` escreve imediatamente no PTY/ConPTY.
-3. `os_read_output` usa `since_seq` para buscar apenas saída nova.
+3. `os_read_output` usa `since_seq` e `since_offset` para buscar apenas saída nova, inclusive quando a resposta precisa ser paginada.
 4. `os_session_status` acompanha PID, shell, diretório e encerramento.
 
 Fora de um objetivo `autonomous`, comandos potencialmente destrutivos exigem
@@ -46,6 +46,22 @@ Fluxo recomendado:
 4. `os_read_output` lê a saída incremental.
 5. `os_goal_update` registra ação, resultado, evidência e próxima etapa.
 6. O agente repete até comprovar todos os critérios.
+
+### Saída grande
+
+O terminal mantém um buffer interno amplo. `os_read_output` pode retornar até
+1 MB por chamada; quando ainda houver dados, a resposta informa `has_more` e
+retorna `next_seq`/`next_offset`. A próxima leitura deve reutilizar esses dois
+cursores para continuar sem perder o meio da saída.
+
+```json
+{
+  "since_seq": 8591,
+  "since_offset": 0,
+  "wait_ms": 1000,
+  "max_bytes": 150000
+}
+```
 
 O servidor não inventa a próxima ação nem chama o modelo sozinho; ele mantém o
 estado e os limites do objetivo. O cliente/agente deve continuar fazendo as

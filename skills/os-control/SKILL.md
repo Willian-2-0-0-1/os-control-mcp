@@ -31,9 +31,12 @@ Use `os_list_sessions` antes de operar uma sessão existente. Confirme o
 `session_id`, o shell e o diretório antes de enviar entrada.
 
 Use `os_send_input` para digitar no terminal e `os_read_output` com o último
-`next_seq` para buscar apenas a saída nova. Não trate o retorno de
-`os_send_input` como prova de que o comando terminou; avalie a saída com
-`os_read_output` e o estado com `os_session_status`.
+`next_seq` e `next_offset` para buscar apenas a saída nova. Pode usar
+`max_bytes` grande quando a tarefa exigir saída extensa. Se a resposta vier
+com `has_more: true` ou `truncated: true`, continue imediatamente usando os
+cursores retornados; não descarte o restante nem marque a etapa como concluída.
+Não trate o retorno de `os_send_input` como prova de que o comando terminou;
+avalie a saída com `os_read_output` e o estado com `os_session_status`.
 
 Em um objetivo `autonomous`, não peça confirmação a cada comando: o usuário
 autorizou a execução contínua dentro dos limites do objetivo. Fora de um

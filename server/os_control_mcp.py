@@ -28,8 +28,12 @@ from typing import Any
 CONFIRM = "I understand this command changes the system"
 SERVER_VERSION = "0.2.0"
 DEFAULT_BUFFER_CHUNKS = 2048
+MAX_BUFFER_CHUNKS = 8192
+MAX_BUFFER_BYTES = 16 * 1024 * 1024
 DEFAULT_WAIT_MS = 250
 MAX_WAIT_MS = 5000
+DEFAULT_READ_BYTES = 200000
+MAX_READ_BYTES = 1000000
 DEFAULT_GOAL_MAX_STEPS = 100
 DEFAULT_GOAL_TIMEOUT_SECONDS = 7200
 MAX_GOAL_MAX_STEPS = 1000
@@ -461,7 +465,8 @@ class Session:
         self.cwd = cwd or str(Path.cwd())
         self.created_at = time.time()
         self.backend: Backend = PosixPtyBackend() if os.name != "nt" else WindowsConPtyBackend()
-        self.buffer: deque[OutputChunk] = deque(maxlen=DEFAULT_BUFFER_CHUNKS)
+        self.buffer: deque[OutputChunk] = deque()
+        self.buffer_bytes = 0
         self.seq = 0
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -482,7 +487,15 @@ class Session:
             if data:
                 with self.changed:
                     self.seq += 1
-                    self.buffer.append(OutputChunk(self.seq, time.time(), data.decode("utf-8", "replace")))
+                    text = data.decode("utf-8", "replace")
+                    chunk = OutputChunk(self.seq, time.time(), text)
+                    self.buffer.append(chunk)
+                    self.buffer_bytes += len(text.encode("utf-8"))
+                    while self.buffer and (
+                        self.buffer_bytes > MAX_BUFFER_BYTES or len(self.buffer) > MAX_BUFFER_CHUNKS
+                    ):
+                        removed = self.buffer.popleft()
+                        self.buffer_bytes -= len(removed.data.encode("utf-8"))
                     self.changed.notify_all()
                 continue
             if self.backend.poll() is not None:
@@ -507,24 +520,70 @@ class Session:
             "output_seq": self.seq,
         }
 
-    def read_output(self, since_seq: int, wait_ms: int, max_bytes: int) -> dict[str, Any]:
+    def read_output(self, since_seq: int, since_offset: int, wait_ms: int, max_bytes: int) -> dict[str, Any]:
         wait_ms = max(0, min(wait_ms, MAX_WAIT_MS))
+        max_bytes = max(256, min(max_bytes, MAX_READ_BYTES))
+        since_offset = max(0, since_offset)
         deadline = time.monotonic() + wait_ms / 1000
         with self.changed:
-            while self.seq <= since_seq and self.alive() and time.monotonic() < deadline:
+            while self.seq <= since_seq and since_offset == 0 and self.alive() and time.monotonic() < deadline:
                 self.changed.wait(timeout=max(0.01, deadline - time.monotonic()))
-            chunks = [chunk for chunk in self.buffer if chunk.seq > since_seq]
-            truncated = bool(chunks and since_seq < self.buffer[0].seq - 1)
-            output = "".join(chunk.data for chunk in chunks)
-            if len(output.encode("utf-8")) > max_bytes:
-                encoded = output.encode("utf-8")[-max_bytes:]
-                output = encoded.decode("utf-8", "replace")
-                truncated = True
+            chunks = [
+                chunk for chunk in self.buffer
+                if chunk.seq > since_seq or (chunk.seq == since_seq and since_offset > 0)
+            ]
+            dropped_before_seq = self.buffer[0].seq if self.buffer else None
+            lost = bool(self.buffer and since_seq < self.buffer[0].seq - 1)
+            parts: list[str] = []
+            remaining = max_bytes
+            next_seq = since_seq
+            next_offset = since_offset
+            consumed_chunks = 0
+            has_more = False
+
+            for index, chunk in enumerate(chunks):
+                offset = since_offset if chunk.seq == since_seq else 0
+                encoded = chunk.data.encode("utf-8")
+                if offset >= len(encoded):
+                    next_seq = chunk.seq
+                    next_offset = 0
+                    continue
+                fragment = encoded[offset:]
+                if len(fragment) <= remaining:
+                    parts.append(fragment.decode("utf-8", "replace"))
+                    remaining -= len(fragment)
+                    next_seq = chunk.seq
+                    next_offset = 0
+                    consumed_chunks += 1
+                    continue
+
+                # Return a prefix and a cursor inside this chunk so large
+                # output can be paged without dropping the middle of a command.
+                prefix = fragment[:remaining].decode("utf-8", "ignore")
+                consumed = len(prefix.encode("utf-8"))
+                if consumed:
+                    parts.append(prefix)
+                    next_seq = chunk.seq
+                    next_offset = offset + consumed
+                    consumed_chunks += 1
+                has_more = True
+                break
+
+            if chunks and next_seq < chunks[-1].seq:
+                has_more = True
+            output = "".join(parts)
+            truncated = lost or has_more
             return {
                 "session_id": self.id,
                 "output": output,
-                "chunks": len(chunks),
-                "next_seq": self.seq,
+                "chunks": consumed_chunks,
+                "next_seq": next_seq,
+                "next_offset": next_offset,
+                "available_until_seq": self.seq,
+                "oldest_seq": self.buffer[0].seq if self.buffer else self.seq,
+                "dropped_before_seq": dropped_before_seq if lost else None,
+                "has_more": has_more,
+                "output_bytes": len(output.encode("utf-8")),
                 "truncated": truncated,
                 "alive": self.alive(),
                 "exit_code": self.backend.poll(),
@@ -687,8 +746,9 @@ TOOLS = [
             "properties": {
                 "session_id": {"type": "string"},
                 "since_seq": {"type": "integer", "minimum": 0, "default": 0},
+                "since_offset": {"type": "integer", "minimum": 0, "default": 0},
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS},
-                "max_bytes": {"type": "integer", "minimum": 256, "maximum": 1000000, "default": 200000},
+                "max_bytes": {"type": "integer", "minimum": 256, "maximum": MAX_READ_BYTES, "default": DEFAULT_READ_BYTES},
             },
             "required": ["session_id"],
             "additionalProperties": False,
@@ -811,8 +871,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "os_read_output":
         return MANAGER.get(args["session_id"]).read_output(
             since_seq=int(args.get("since_seq", 0)),
+            since_offset=int(args.get("since_offset", 0)),
             wait_ms=int(args.get("wait_ms", DEFAULT_WAIT_MS)),
-            max_bytes=int(args.get("max_bytes", 200000)),
+            max_bytes=int(args.get("max_bytes", DEFAULT_READ_BYTES)),
         )
     if name == "os_session_status":
         return MANAGER.get(args["session_id"]).status()
