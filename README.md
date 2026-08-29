@@ -49,6 +49,19 @@ dos limites de passos e tempo definidos pelo objetivo. O servidor é destinado a
 uso local e deve continuar protegido por autenticação e escopo quando for
 colocado atrás de um túnel remoto.
 
+## Diagnóstico e controle do sistema
+
+Além das sessões persistentes, o MCP oferece:
+
+- os_system_info para plataforma, versão, diretório, shells disponíveis e limite de sessões;
+- os_process_list para listar processos sem argumentos de linha de comando, reduzindo o risco de vazar segredos;
+- os_process_signal para interromper ou encerrar um processo com confirmação explícita.
+
+As ferramentas MCP agora declaram readOnlyHint, destructiveHint, idempotentHint
+e openWorldHint, permitindo que clientes como ChatGPT/Codex exibam melhor o
+risco de cada ação. O servidor limita a 32 sessões simultâneas e 64 KiB por
+envio de entrada.
+
 ## Objetivos autônomos
 
 Fluxo recomendado:

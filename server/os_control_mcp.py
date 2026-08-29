@@ -26,7 +26,7 @@ from typing import Any
 
 
 CONFIRM = "I understand this command changes the system"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 DEFAULT_BUFFER_CHUNKS = 2048
 MAX_BUFFER_CHUNKS = 8192
 MAX_BUFFER_BYTES = 16 * 1024 * 1024
@@ -34,6 +34,8 @@ DEFAULT_WAIT_MS = 250
 MAX_WAIT_MS = 5000
 DEFAULT_READ_BYTES = 200000
 MAX_READ_BYTES = 1000000
+MAX_INPUT_CHARS = 64 * 1024
+MAX_SESSIONS = 32
 DEFAULT_GOAL_MAX_STEPS = 100
 DEFAULT_GOAL_TIMEOUT_SECONDS = 7200
 MAX_GOAL_MAX_STEPS = 1000
@@ -92,14 +94,83 @@ def shell_command(shell_id: str) -> list[str]:
 def dangerous_command(command: str) -> bool:
     patterns = (
         r"\brm\s+-[^\n]*r",
+        r"\b(sudo|su)\b",
+        r"\b(dd|mkfs|fdisk|parted|mount|umount)\b",
+        r"\b(kill|pkill|killall|taskkill)\b",
+        r"\b(systemctl|service)\s+(stop|disable|mask|restart|kill)\b",
+        r"\b(shutdown|reboot|poweroff|halt)\b",
+        r"\b(curl|wget)\b[^\n]*\|\s*(ba)?sh\b",
+        r"\b(python|python3|node|perl|ruby)\s+(-c|--eval)\b",
+        r"\b(git\s+clean|docker\s+system\s+prune)\b",
         r"\b(del|erase|rmdir)\b[^\n]*/s",
-        r"\b(format|diskpart|shutdown|reboot|poweroff)\b",
+        r"\b(format|diskpart)\b",
         r"\b(stop-computer|restart-computer|remove-item)\b",
         r"\b(reg\s+(add|delete)|set-netfirewallrule|netsh\s+advfirewall)\b",
         r"\b(chmod|chown)\s+(-[^\n]*)?777\b",
+        r"(^|[;&|])\s*(>|>>|2>|2>>|tee)\s*/(?:etc|boot|dev|sys|proc)\b",
     )
     lowered = command.lower()
     return any(re.search(pattern, lowered) for pattern in patterns)
+
+
+def system_info() -> dict[str, Any]:
+    shells = {
+        shell_id: shutil.which(command) is not None or Path(command).exists()
+        for shell_id, command in {
+            "bash": "bash",
+            "sh": "sh",
+            "zsh": "zsh",
+            "cmd": "cmd.exe",
+            "powershell": "powershell.exe",
+            "pwsh": "pwsh",
+            "wsl-bash": "wsl.exe",
+        }.items()
+    }
+    return {
+        "server_version": SERVER_VERSION,
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "hostname": platform.node(),
+        "cwd": str(Path.cwd()),
+        "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+        "shells": shells,
+        "session_count": len(MANAGER.sessions) if "MANAGER" in globals() else 0,
+        "session_limit": MAX_SESSIONS,
+    }
+
+
+def process_list(limit: int) -> list[dict[str, Any]]:
+    limit = max(1, min(limit, 200))
+    if os.name == "nt":
+        completed = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        rows: list[dict[str, Any]] = []
+        for line in completed.stdout.splitlines()[:limit]:
+            fields = [item.strip().strip('"') for item in line.split(",")]
+            if len(fields) >= 2:
+                rows.append({"name": fields[0], "pid": fields[1], "memory": fields[4] if len(fields) > 4 else ""})
+        return rows
+    completed = subprocess.run(
+        ["ps", "-eo", "pid=,ppid=,stat=,comm=", "--sort=pid"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    rows = []
+    for line in completed.stdout.splitlines()[:limit]:
+        fields = line.split(None, 3)
+        if len(fields) == 4:
+            rows.append({"pid": int(fields[0]), "ppid": int(fields[1]), "state": fields[2], "name": fields[3]})
+    return rows
 
 
 class Backend:
@@ -635,6 +706,14 @@ class SessionManager:
         self.lock = threading.RLock()
 
     def create(self, name: str, shell: str, cwd: str | None, cols: int, rows: int, client_id: str) -> Session:
+        with self.lock:
+            if len(self.sessions) >= MAX_SESSIONS:
+                raise ValueError(f"Limite de {MAX_SESSIONS} sessões ativas atingido")
+        if cwd:
+            resolved_cwd = Path(cwd).expanduser()
+            if not resolved_cwd.is_dir():
+                raise ValueError(f"Diretório de trabalho não encontrado: {cwd}")
+            cwd = str(resolved_cwd.resolve())
         session = Session(name, shell, cwd, cols, rows, client_id)
         session.start()
         with self.lock:
@@ -861,7 +940,63 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "os_system_info",
+        "description": "Retorna informações não sensíveis do sistema, shells disponíveis e limites do servidor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "os_process_list",
+        "description": "Lista processos locais sem argumentos de linha de comando, evitando expor segredos acidentalmente.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "os_process_signal",
+        "description": "Encerra ou interrompe um processo local. Sempre exige confirmação explícita.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pid": {"type": "integer", "minimum": 2},
+                "signal": {"type": "string", "enum": ["interrupt", "terminate", "kill"], "default": "terminate"},
+                "confirm": {"type": "string", "enum": [CONFIRM]},
+            },
+            "required": ["pid", "confirm"],
+            "additionalProperties": False,
+        },
+    },
 ]
+
+
+READ_ONLY_TOOLS = {
+    "os_list_sessions",
+    "os_goal_list",
+    "os_goal_status",
+    "os_read_output",
+    "os_session_status",
+    "os_system_info",
+    "os_process_list",
+}
+DESTRUCTIVE_TOOLS = {"os_send_input", "os_interrupt", "os_close_session", "os_process_signal"}
+IDEMPOTENT_TOOLS = {"os_read_output", "os_session_status", "os_system_info", "os_process_list", "os_resize_session"}
+
+for _tool in TOOLS:
+    _name = _tool["name"]
+    _tool["annotations"] = {
+        "readOnlyHint": _name in READ_ONLY_TOOLS,
+        "destructiveHint": _name in DESTRUCTIVE_TOOLS,
+        "idempotentHint": _name in IDEMPOTENT_TOOLS,
+        "openWorldHint": _name in DESTRUCTIVE_TOOLS,
+    }
 
 
 def _scope_client_id(args: dict[str, Any], context_client_id: str | None) -> str | None:
@@ -885,6 +1020,29 @@ def call_tool(
     scope_client_id = _scope_client_id(args, context_client_id)
     if name == "os_list_sessions":
         return {"sessions": MANAGER.list(scope_client_id)}
+    if name == "os_system_info":
+        return system_info()
+    if name == "os_process_list":
+        return {"processes": process_list(int(args.get("limit", 50)))}
+    if name == "os_process_signal":
+        if args.get("confirm") != CONFIRM:
+            raise ValueError(f"Encerramento de processo bloqueado. Para confirmar, use confirm exatamente: {CONFIRM}")
+        pid = int(args["pid"])
+        if pid <= 1 or pid == os.getpid():
+            raise ValueError("PID protegido")
+        if os.name == "nt":
+            force = "/F" if args.get("signal", "terminate") == "kill" else ""
+            command = ["taskkill", "/PID", str(pid), "/T"]
+            if force:
+                command.append(force)
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
+            if completed.returncode:
+                raise RuntimeError(completed.stderr.strip() or completed.stdout.strip() or "taskkill falhou")
+        else:
+            signal_name = str(args.get("signal", "terminate"))
+            signal_map = {"interrupt": signal.SIGINT, "terminate": signal.SIGTERM, "kill": signal.SIGKILL}
+            os.kill(pid, signal_map[signal_name])
+        return {"ok": True, "pid": pid, "signal": args.get("signal", "terminate")}
     if name == "os_goal_start":
         session_id = args.get("session_id")
         if session_id:
@@ -931,6 +1089,12 @@ def call_tool(
     if name == "os_send_input":
         session = MANAGER.get(args["session_id"], scope_client_id)
         text = str(args["text"])
+        if not text:
+            raise ValueError("text não pode ser vazio")
+        if len(text) > MAX_INPUT_CHARS:
+            raise ValueError(f"text excede o limite de {MAX_INPUT_CHARS} caracteres")
+        if "\x00" in text:
+            raise ValueError("text não pode conter NUL")
         goal = GOALS.get(str(args["goal_id"]), scope_client_id) if args.get("goal_id") else None
         if goal:
             if goal.session_id and goal.session_id != session.id:
@@ -1052,7 +1216,11 @@ def _dispatch_request(request: dict[str, Any]) -> None:
 
 def main() -> None:
     while True:
-        request = read_json()
+        try:
+            request = read_json()
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"JSON inválido: {exc}"}})
+            continue
         if request is None:
             for session_id in MANAGER.ids():
                 try:

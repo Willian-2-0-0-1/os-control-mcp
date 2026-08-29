@@ -94,11 +94,52 @@ class MultiChatRuntimeTest(unittest.TestCase):
         initialized = self.mcp.call("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(
             self.mcp.response(initialized)["result"]["serverInfo"]["version"],
-            "0.3.0",
+            "0.4.0",
         )
 
     def tearDown(self) -> None:
         self.mcp.close()
+
+
+    def test_system_diagnostics_and_tool_annotations(self) -> None:
+        tools = self.mcp.response(self.mcp.call("tools/list"))["result"]
+        by_name = {item["name"]: item for item in tools["tools"]}
+        for name in ("os_system_info", "os_process_list", "os_process_signal"):
+            self.assertIn(name, by_name)
+            self.assertIn("annotations", by_name[name])
+        self.assertTrue(by_name["os_system_info"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["os_process_signal"]["annotations"]["destructiveHint"])
+
+        info = self.mcp.result(self.mcp.tool("os_system_info"))
+        self.assertEqual(info["server_version"], "0.4.0")
+        self.assertIn("shells", info)
+
+        processes = self.mcp.result(self.mcp.tool("os_process_list", {"limit": 5}))
+        self.assertLessEqual(len(processes["processes"]), 5)
+        self.assertTrue(all("name" in item and "pid" in item for item in processes["processes"]))
+
+    def test_sensitive_input_and_process_actions_need_confirmation(self) -> None:
+        created = self.mcp.result(self.mcp.tool("os_create_session", {
+            "name": "validation", "shell": "bash", "client_id": "validation",
+        }))
+        session_id = created["session_id"]
+        blocked = self.mcp.tool("os_send_input", {
+            "session_id": session_id,
+            "client_id": "validation",
+            "text": "sudo true",
+        })
+        result = self.mcp.response(blocked)["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("Comando sensível bloqueado", result["structuredContent"]["error"])
+
+        signal_call = self.mcp.tool("os_process_signal", {"pid": 1})
+        signal_result = self.mcp.response(signal_call)["result"]
+        self.assertTrue(signal_result["isError"])
+        self.assertIn("Encerramento de processo bloqueado", signal_result["structuredContent"]["error"])
+
+        self.mcp.result(self.mcp.tool("os_close_session", {
+            "session_id": session_id, "client_id": "validation", "confirm": CONFIRM,
+        }))
 
     def test_two_chat_scopes_and_concurrent_long_read(self) -> None:
         tools = self.mcp.call("tools/list")

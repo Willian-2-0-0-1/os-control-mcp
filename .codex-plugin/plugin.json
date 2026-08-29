@@ -1,6 +1,6 @@
 {
   "name": "os-control-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MCP local para controlar sessões interativas e objetivos autônomos de Bash, CMD, PowerShell e WSL.",
   "author": {
     "name": "Open source contributors"

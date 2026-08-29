@@ -49,3 +49,12 @@ autorizou a execução contínua dentro dos limites do objetivo. Fora de um
 objetivo autônomo, peça confirmação explícita antes de comandos destrutivos,
 alteração de rede, instalação de software, encerramento de processos ou
 encerramento de sessões. Nunca envie chaves, senhas ou tokens para o terminal.
+
+## Diagnóstico do host
+
+Use os_system_info antes de iniciar uma operação que dependa do sistema ou
+de um shell específico. Use os_process_list para diagnóstico sem expor
+argumentos de processos. Use os_process_signal somente quando o usuário
+autorizar explicitamente o encerramento do PID; confirme o PID e o sinal antes
+da chamada. Não trate os_send_input em uma sessão autônoma como autorização
+para ignorar os critérios do objetivo ou os limites configurados.
